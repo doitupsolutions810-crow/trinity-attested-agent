@@ -1,5 +1,6 @@
 /**
  * Trinity Attested Agent - value-causal witnesses + explicit promotion gate.
+ * Fix: /api/attested/graph endpoint (advertised by loose binding, was missing).
  */
 import express from "express";
 import cors from "cors";
@@ -50,6 +51,11 @@ function lastWitnessHash(): string | null {
   const latest = files.map((f) => readJSON<AttestedProgram | null>(`attested/${f}`, null)).filter(Boolean)
     .sort((a, b) => (b!.createdAt - a!.createdAt))[0];
   return latest?.witness.witnessHash ?? null;
+}
+
+function loadAllAttested(): AttestedProgram[] {
+  const files = fs.readdirSync(path.join(DATA, "attested")).filter((f) => f.endsWith(".json"));
+  return files.map((f) => readJSON<AttestedProgram | null>(`attested/${f}`, null)).filter(Boolean) as AttestedProgram[];
 }
 
 const app = express();
@@ -112,8 +118,32 @@ app.post("/api/refute", (req, res) => {
 });
 
 app.get("/api/attested", (_req, res) => {
-  const files = fs.readdirSync(path.join(DATA, "attested")).filter((f) => f.endsWith(".json"));
-  res.json(files.map((f) => readJSON<AttestedProgram | null>(`attested/${f}`, null)).filter(Boolean));
+  res.json(loadAllAttested());
+});
+
+// FIX: attested graph — next-refines chain as nodes + edges (was advertised by loose binding but missing)
+app.get("/api/attested/graph", (_req, res) => {
+  const programs = loadAllAttested();
+  const nodes = programs.map((p) => ({
+    id: p.id,
+    claim: p.claim.slice(0, 80),
+    chamberId: p.chamberId,
+    status: p.status,
+    witnessId: p.witness.witnessId,
+    witnessHash: p.witness.witnessHash,
+    signer: p.witness.signer,
+    refutationCount: p.refutations.length,
+    createdAt: p.createdAt,
+  }));
+  const edges = programs
+    .filter((p) => p.witness.prevWitnessHash)
+    .map((p) => {
+      const parent = programs.find((q) => q.witness.witnessHash === p.witness.prevWitnessHash);
+      return { from: parent?.id ?? "genesis", to: p.id, kind: "next-refines" };
+    });
+  const active = programs.filter((p) => p.status === "active").length;
+  const refuted = programs.filter((p) => p.status === "refuted").length;
+  res.json({ nodes, edges, stats: { total: programs.length, active, refuted, chainDepth: edges.length + (programs.length > 0 ? 1 : 0) } });
 });
 
 app.get("/api/drafts", (_req, res) => {
@@ -169,6 +199,12 @@ app.post("/api/quorum/:id/sign", (req, res) => {
   res.json({ quorum: q });
 });
 
+app.get("/api/quorum/:id", (req, res) => {
+  const q = quorums[req.params.id];
+  if (!q) return res.status(404).json({ error: "not found" });
+  res.json(q);
+});
+
 app.post("/api/next-refines", (req, res) => {
   const { programId, refinedClaim, signer } = req.body || {};
   if (!programId || !refinedClaim || !signer) return res.status(400).json({ error: "programId, refinedClaim, signer required" });
@@ -189,10 +225,10 @@ app.post("/api/next-refines", (req, res) => {
   res.json({ parent: programId, child, note: "Chain extended. Not a formal proof - a signed tightening." });
 });
 
-app.get("/api/quorum/:id", (req, res) => {
-  const q = quorums[req.params.id];
-  if (!q) return res.status(404).json({ error: "not found" });
-  res.json(q);
+app.post("/api/quorum/threshold-preview", (req, res) => {
+  const required = Math.max(2, Number(req.body?.requiredSigners) || 2);
+  const signers = Array.isArray(req.body?.signers) ? req.body.signers.map(String) : [];
+  res.json({ required, provided: signers.length, wouldSeal: signers.length >= required, shortfall: Math.max(0, required - signers.length) });
 });
 
 app.listen(PORT, () => console.log(`Trinity Attested Agent on :${PORT}`));
